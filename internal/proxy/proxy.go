@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 )
@@ -30,8 +31,37 @@ func New(target *url.URL, cache *Cache) *Proxy {
 	}
 }
 
+// cacheKey includes Accept-Encoding so a compressed variant is never served
+// to a client that did not ask for it.
+func cacheKey(r *http.Request) string {
+	return r.URL.RequestURI() + "\x00" + r.Header.Get("Accept-Encoding")
+}
+
+// storable reports whether an upstream response may be shared between clients.
+func storable(h http.Header) bool {
+	if h.Get("Set-Cookie") != "" {
+		return false
+	}
+	for _, d := range strings.Split(strings.ToLower(h.Get("Cache-Control")), ",") {
+		switch strings.TrimSpace(d) {
+		case "private", "no-store", "no-cache":
+			return false
+		}
+	}
+	// Only Accept-Encoding is part of the cache key; any other Vary means
+	// the body depends on a request header we do not key on.
+	for _, v := range h.Values("Vary") {
+		for _, f := range strings.Split(v, ",") {
+			if f = strings.TrimSpace(f); f != "" && !strings.EqualFold(f, "Accept-Encoding") {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (p *Proxy) Handle(c *gin.Context) {
-	key := c.Request.URL.RequestURI()
+	key := cacheKey(c.Request)
 
 	// Menampilkan cache jika tersedia
 	if e, ok := p.cache.Get(key); ok && c.Request.Header.Get("Authorization") == "" && c.Request.Header.Get("Cookie") == "" {
@@ -51,7 +81,7 @@ func (p *Proxy) Handle(c *gin.Context) {
 
 	// Menyimpan respons sukses didalam cache
 	private := c.Request.Header.Get("Authorization") != "" || c.Request.Header.Get("Cookie") != ""
-	if !private && rec.status == http.StatusOK && !rec.overflow && rec.Header().Get("Set-Cookie") == "" {
+	if !private && rec.status == http.StatusOK && !rec.overflow && storable(rec.Header()) {
 		p.cache.Set(key, Entry{
 			Status: rec.status,
 			Header: rec.Header().Clone(),
